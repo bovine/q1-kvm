@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -55,6 +56,7 @@ type Node struct {
 	closeFn func() error
 	lc      *local.Client
 	link    *Link
+	srv     *tsnet.Server // non-nil only when not using the kernel-WireGuard fast path
 	cancel  context.CancelFunc
 	done    chan struct{}
 
@@ -77,13 +79,24 @@ func StartNode(opts NodeOptions) (*Node, error) {
 		var err error
 		link, err = opts.OpenLink()
 		if err != nil {
-			return nil, fmt.Errorf("failed to open the tunnel interface: %w", err)
+			// No kernel WireGuard and no OS TUN device available (e.g. this kernel
+			// has neither CONFIG_WIREGUARD nor CONFIG_TUN at all, as opposed to
+			// just lacking a loaded module). Rather than fail outright, fall
+			// through to tsnet's own built-in userspace network stack below: the
+			// node still gets a real, working Tailscale identity and IP, it just
+			// isn't visible to the kernel, so nothing is reachable on it unless
+			// the caller explicitly proxies a port with Node.Listen.
+			if opts.Logf != nil {
+				opts.Logf("no OS network interface available (%v); using userspace networking instead", err)
+			}
+			link = nil
 		}
 	}
 
 	var (
 		lc      *local.Client
 		closeFn func() error
+		srv     *tsnet.Server
 		err     error
 	)
 	if link != nil && link.KernelWG != nil {
@@ -93,7 +106,7 @@ func StartNode(opts NodeOptions) (*Node, error) {
 			return nil, err
 		}
 	} else {
-		srv := &tsnet.Server{
+		srv = &tsnet.Server{
 			Dir:        opts.StateDir,
 			Hostname:   opts.Hostname,
 			ControlURL: opts.ControlURL,
@@ -126,6 +139,7 @@ func StartNode(opts NodeOptions) (*Node, error) {
 		closeFn: closeFn,
 		lc:      lc,
 		link:    link,
+		srv:     srv,
 		cancel:  cancel,
 		done:    make(chan struct{}),
 		status: &Status{
@@ -213,6 +227,22 @@ func (n *Node) Certificate(ctx context.Context, domain string) (*tls.Certificate
 
 func CertificateRetryAfter(err error) (time.Duration, bool) {
 	return local.RateLimitRetryAfter(err)
+}
+
+// Listen opens a listener on the tsnet userspace network stack, for inbound
+// connections to this node's Tailscale IP. It only works when the node is
+// running tsnet's own built-in netstack (i.e. no kernel WireGuard/TUN was
+// available, so StartNode fell back to a plain *tsnet.Server); in that mode
+// nothing about the node is visible to the host kernel, so anything meant to
+// be reachable over Tailscale — such as proxying the local web UI or SSH
+// daemon — has to be exposed explicitly through a listener like this one,
+// rather than relying on the host's normal 0.0.0.0-bound listeners being
+// auto-routed to via a kernel interface.
+func (n *Node) Listen(network, addr string) (net.Listener, error) {
+	if n.srv == nil {
+		return nil, errors.New("Listen is only available when running tsnet's userspace network stack (no kernel WireGuard/TUN interface was available)")
+	}
+	return n.srv.Listen(network, addr)
 }
 
 func (n *Node) Close() error {

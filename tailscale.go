@@ -3,6 +3,8 @@ package kvm
 import (
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -18,7 +20,91 @@ var (
 	tailscaleOpenLink  = func() (*tailscale.Link, error) {
 		return tailscale.OpenTUN(tailscaleDebugf)
 	}
+	// tailscaleForwards holds the listeners opened by startTailscaleForwardsLocked,
+	// guarded by tailscaleMu like everything else in this file.
+	tailscaleForwards []net.Listener
 )
+
+// tailscaleForwardSpec is a fixed TCP port to expose over Tailscale.
+//
+// This only does anything when the node is running tsnet's userspace network
+// stack (no kernel WireGuard/TUN interface available on this device): in that
+// mode nothing about the node is visible to the host kernel, so the host's
+// normal 0.0.0.0-bound listeners (the web UI, dropbear SSH) are never
+// auto-routed to and have to be proxied explicitly. When a kernel interface
+// is available, Node.Listen fails harmlessly and these forwards are skipped,
+// since the kernel already routes to those listeners on its own.
+type tailscaleForwardSpec struct {
+	network string
+	listen  string
+	target  string
+}
+
+var tailscaleForwardSpecs = []tailscaleForwardSpec{
+	{network: "tcp", listen: ":80", target: "127.0.0.1:80"}, // web UI
+	{network: "tcp", listen: ":22", target: "127.0.0.1:22"}, // SSH (dropbear)
+}
+
+// startTailscaleForwardsLocked opens the fixed forwards above on node and
+// starts forwarding goroutines for each one that succeeds. Must be called
+// with tailscaleMu held.
+func startTailscaleForwardsLocked(node *tailscale.Node) {
+	for _, spec := range tailscaleForwardSpecs {
+		ln, err := node.Listen(spec.network, spec.listen)
+		if err != nil {
+			// Expected and harmless when a kernel interface is already routing
+			// to the host's own listeners; log at debug rather than warn.
+			tailscaleLogger.Debug().Err(err).Str("addr", spec.listen).Msg("tailscale: not forwarding this port")
+			continue
+		}
+		tailscaleForwards = append(tailscaleForwards, ln)
+		go acceptAndForwardTailscale(ln, spec.target)
+	}
+}
+
+// stopTailscaleForwardsLocked closes every listener opened by
+// startTailscaleForwardsLocked. Must be called with tailscaleMu held.
+func stopTailscaleForwardsLocked() {
+	for _, ln := range tailscaleForwards {
+		_ = ln.Close()
+	}
+	tailscaleForwards = nil
+}
+
+// acceptAndForwardTailscale accepts connections on ln until it's closed,
+// forwarding each one to target. It is protocol-agnostic (a plain
+// bidirectional byte copy), so it works the same for the HTTP web UI and for
+// raw SSH traffic without needing to touch either server's own code.
+func acceptAndForwardTailscale(ln net.Listener, target string) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go forwardTailscaleConn(conn, target)
+	}
+}
+
+func forwardTailscaleConn(src net.Conn, target string) {
+	defer src.Close()
+	dst, err := net.Dial("tcp", target)
+	if err != nil {
+		tailscaleLogger.Warn().Err(err).Str("target", target).Msg("tailscale: forward dial failed")
+		return
+	}
+	defer dst.Close()
+
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(dst, src)
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(src, dst)
+		done <- struct{}{}
+	}()
+	<-done
+}
 
 const tailscaleScriptNamesEvery = 30 * time.Second
 
@@ -84,6 +170,8 @@ func startTailscaleLocked(authKey string) error {
 	if tailscaleStartErr != nil {
 		tailscaleNode = nil
 		tailscaleLogger.Error().Err(tailscaleStartErr).Msg("failed to start tailscale")
+	} else {
+		startTailscaleForwardsLocked(tailscaleNode)
 	}
 	return tailscaleStartErr
 }
@@ -92,6 +180,7 @@ func stopTailscaleLocked() {
 	if tailscaleNode == nil {
 		return
 	}
+	stopTailscaleForwardsLocked()
 	if err := tailscaleNode.Close(); err != nil {
 		tailscaleLogger.Warn().Err(err).Msg("failed to stop tailscale")
 	}
@@ -102,6 +191,7 @@ func stopTailscaleLocked() {
 func logoutTailscaleLocked(controlURL string) error {
 	if node := tailscaleNode; node != nil {
 		tailscaleNode = nil
+		stopTailscaleForwardsLocked()
 		err := node.Logout()
 		setTailscaleHostNames(nil)
 		return err

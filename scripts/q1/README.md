@@ -81,6 +81,28 @@ both `q1-install.sh` and `q1-prepare.sh` stop that script and take the LED over 
 `red`/`green`/`blue`) still works if you want a different scheme — it's called from
 `led()` in `run.sh` and from `stop_service()` in `/etc/init.d/jetkvm`.
 
+## Tailscale
+
+The stock Q1 kernel has no `CONFIG_TUN`, `CONFIG_WIREGUARD`, or `CONFIG_NF_TABLES`
+(confirmed via `zcat /proc/config.gz`; no matching `.ko` files exist either, and
+nothing shows up in `lsmod`) — this is a genuine absence in the kernel build, not
+just an unloaded module, so it can't be fixed with `mknod`/`modprobe` from
+userspace. That rules out both of the data-plane paths the built-in Tailscale
+client tries by default: kernel WireGuard and a kernel TUN device. (Netbird would
+hit the same wall, for the same reason.)
+
+Tailscale still works, though, because `tsnet` (the Go library this fork embeds)
+also has its own userspace network stack that doesn't need either one. On a
+device like the Q1, enabling Tailscale now falls back to that mode
+automatically: you still get a real Tailscale identity and IP, but since nothing
+about the node is visible to the kernel, only two ports are explicitly forwarded
+over the Tailscale interface — **80** (the web UI) and **22** (this device's own
+dropbear SSH). Anything else, including ICMP ping to the Tailscale IP and the
+"exit node" toggle in Settings, won't work in this mode; both need a real kernel
+interface. If you ever build a kernel with TUN or WireGuard support, the normal
+kernel-backed path (and the exit-node feature) takes over automatically — no
+config change needed on the JetKVM side.
+
 ## Troubleshooting
 
 - **Recurring `configfs-gadget gadget: sending command-failure status` in `dmesg`:**
