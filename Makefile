@@ -35,12 +35,19 @@ ifeq ($(ENABLE_SYNC_TRACE), 1)
 endif
 
 GO_RELEASE_BUILD_ARGS := -trimpath $(GO_BUILD_ARGS)
+# The built-in Tailscale client reports this version. Without it, tsnet reports
+# "<version>-ERR-BuildInfo", because building cmd/main.go by file name embeds no
+# version control information.
+TAILSCALE_VERSION := $(shell awk '$$1 == "tailscale.com" { print substr($$2, 2); exit }' go.mod)
+
 GO_LDFLAGS := \
   -s -w \
   -X $(PROMETHEUS_TAG).Branch=$(BRANCH) \
   -X $(PROMETHEUS_TAG).BuildDate=$(BUILDDATE) \
   -X $(PROMETHEUS_TAG).Revision=$(REVISION) \
-  -X $(KVM_PKG_NAME).builtTimestamp=$(BUILDTS)
+  -X $(KVM_PKG_NAME).builtTimestamp=$(BUILDTS) \
+  -X tailscale.com/version.longStamp=$(TAILSCALE_VERSION) \
+  -X tailscale.com/version.shortStamp=$(TAILSCALE_VERSION)
 
 GO_ARGS := GOOS=linux GOARCH=arm GOARM=7 ARCHFLAGS="-arch arm"
 # if BUILDKIT_PATH exists, use buildkit to build
