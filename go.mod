@@ -1,6 +1,6 @@
 module github.com/jetkvm/kvm
 
-go 1.26.6
+go 1.27.4
 
 godebug multipathtcp=0
 
@@ -56,7 +56,7 @@ require (
 	golang.zx2c4.com/wireguard/wgctrl v0.0.0-20241231184526-a9ab2273dd10
 	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12
-	tailscale.com v1.102.5
+	tailscale.com v1.106.8
 )
 
 replace github.com/pojntfx/go-nbd v0.3.2 => github.com/chemhack/go-nbd v0.0.0-20241006125820-59e45f5b1e7b
