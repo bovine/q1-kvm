@@ -1,0 +1,28 @@
+name: temporary go mod tidy
+
+on:
+  push:
+    branches: [q1/bump-tailscale]
+
+permissions:
+  contents: write
+
+jobs:
+  tidy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.27.5"
+      - name: Tidy
+        run: go mod tidy
+      - name: Commit go.mod and go.sum
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add go.mod go.sum
+          git diff --cached --quiet || git commit -m 'Run go mod tidy'
+          git push
+      - name: Test Tailscale package
+        run: go test ./internal/tailscale/
