@@ -447,7 +447,7 @@ type kernelWGEngine struct {
 	muxTSPort    uint16
 	shieldsUp    bool
 	filterGen    uint64
-	peerConfigFn func(key.NodePublic) ([]netip.Prefix, bool)
+	peerConfigFn func(key.NodePublic) (wgcfg.PeerConfig, bool)
 	derpProxies  map[key.NodePublic]*derpPeerProxy
 	knownPeers   map[key.NodePublic]bool
 	peerPaths    map[key.NodePublic]*peerPathState
@@ -462,14 +462,14 @@ func (e *kernelWGEngine) startBackgroundLoops() {
 	go e.runEndpointSyncLoop()
 }
 
-func (e *kernelWGEngine) SetPeerConfigFunc(fn func(key.NodePublic) ([]netip.Prefix, bool)) {
+func (e *kernelWGEngine) SetPeerConfigFunc(fn func(key.NodePublic) (wgcfg.PeerConfig, bool)) {
 	e.mu.Lock()
 	e.peerConfigFn = fn
 	e.mu.Unlock()
 	// Keep the embedded userspace wireguard-go device peerless so it never
 	// initiates conflicting handshakes on Tailscale's UDP port.
-	e.Engine.SetPeerConfigFunc(func(key.NodePublic) ([]netip.Prefix, bool) {
-		return nil, false
+	e.Engine.SetPeerConfigFunc(func(key.NodePublic) (wgcfg.PeerConfig, bool) {
+		return wgcfg.PeerConfig{}, false
 	})
 }
 
@@ -602,8 +602,10 @@ func (e *kernelWGEngine) SyncDevicePeer(pk key.NodePublic) {
 	e.syncPeerLocked(pk)
 }
 
-func (e *kernelWGEngine) ResetDevicePeer(pk key.NodePublic) {
-	e.Engine.ResetDevicePeer(pk)
+// MarkDevicePeerForHandshake is called when a peer appears to have restarted.
+// The kernel peer is recreated to flush its stale session keys.
+func (e *kernelWGEngine) MarkDevicePeerForHandshake(pk key.NodePublic) {
+	e.Engine.MarkDevicePeerForHandshake(pk)
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -635,7 +637,8 @@ func (e *kernelWGEngine) syncPeerLocked(pk key.NodePublic) {
 	if e.peerConfigFn == nil {
 		return
 	}
-	allowedIPs, ok := e.peerConfigFn(pk)
+	conf, ok := e.peerConfigFn(pk)
+	allowedIPs := conf.AllowedIPs
 	if !ok || len(allowedIPs) == 0 {
 		e.removePeerLocked(pk)
 		return
@@ -807,7 +810,7 @@ func (e *kernelWGEngine) removePeerLocked(pk key.NodePublic) {
 	delete(e.knownPeers, pk)
 }
 
-func (e *kernelWGEngine) ensureDERPProxyLocked(src key.NodePublic, regionID int) (*derpPeerProxy, error) {
+func (e *kernelWGEngine) ensureDERPProxyLocked(src key.NodePublic, regionID tailcfg.DERPRegionID) (*derpPeerProxy, error) {
 	if proxy, ok := e.derpProxies[src]; ok {
 		proxy.regionID.Store(int32(regionID))
 		return proxy, nil
@@ -827,7 +830,7 @@ func (e *kernelWGEngine) ensureDERPProxyLocked(src key.NodePublic, regionID int)
 // handleDERPRecv bridges DERP-relayed WireGuard packets from magicsock into
 // kernel wireguard.ko via a per-peer loopback UDP socket, allowing peers behind
 // strict firewalls to establish sessions and seamlessly roam to direct UDP.
-func (e *kernelWGEngine) handleDERPRecv(regionID int, src key.NodePublic, pkt []byte) bool {
+func (e *kernelWGEngine) handleDERPRecv(regionID tailcfg.DERPRegionID, src key.NodePublic, pkt []byte) bool {
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
@@ -858,7 +861,7 @@ func (e *kernelWGEngine) runDERPProxyReadLoop(proxy *derpPeerProxy) {
 		if err != nil {
 			return
 		}
-		region := int(proxy.regionID.Load())
+		region := tailcfg.DERPRegionID(proxy.regionID.Load())
 		if region == 0 {
 			continue
 		}
@@ -946,7 +949,7 @@ func startKernelNode(opts NodeOptions, kwg *KernelWGLink) (*local.Client, func()
 		ControlKnobs:  sys.ControlKnobs(),
 		HealthTracker: sys.HealthTracker.Get(),
 		Metrics:       sys.UserMetricsRegistry(),
-		OnDERPRecv: func(regionID int, src key.NodePublic, pkt []byte) bool {
+		OnDERPRecv: func(regionID tailcfg.DERPRegionID, src key.NodePublic, pkt []byte) bool {
 			if kwgEng == nil {
 				return false
 			}

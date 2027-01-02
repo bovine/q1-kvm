@@ -1,0 +1,11 @@
+version: 2
+updates:
+  # Tailscale is compiled into jetkvm_app, so a new release only reaches the
+  # device through a go.mod bump and a rebuild.
+  - package-ecosystem: "gomod"
+    directory: "/"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+    allow:
+      - dependency-name: "tailscale.com"
